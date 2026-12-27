@@ -387,6 +387,14 @@ function doPost(e) {
       return reviewParentLink_(session, data.code, data.row, data.decision);
     }
 
+    // ── STUDENTS (admins, and teachers for their advisory classes) ──
+    if (data.action === 'portalSaveStudent') {
+      if (!checkRateLimit_(data.sessionToken || 'anon', 'write').allowed) return createResponse_(false, 'Rate limit exceeded.');
+      const session = verifySession_(data.sessionToken);
+      if (!session) return createResponse_(false, 'Session expired or invalid');
+      return portalSaveStudent_(session, data.student, data.isNew);
+    }
+
     // ── USER MANAGEMENT (portal admins only) ──
     if (['portalSaveUser','portalDeleteUser','portalDeleteData'].includes(data.action)) {
       if (!checkRateLimit_(data.sessionToken || 'anon', 'write').allowed) return createResponse_(false, 'Rate limit exceeded.');
@@ -644,7 +652,8 @@ function adminGetUsers_() {
         userType:        data[i][2],
         fullName:        data[i][3],
         studentIds:      parseStudentIds_(data[i][4]),
-        assignedClasses: data[i][5] ? JSON.parse(data[i][5]) : []
+        assignedClasses: data[i][5] ? JSON.parse(data[i][5]) : [],
+        advisoryClasses: data[i][6] ? JSON.parse(data[i][6]) : []
       });
     }
     return createResponse_(true, 'Users retrieved', { users });
@@ -683,7 +692,8 @@ function adminCreateUser_(user) {
     sheet.appendRow([
       user.username, hashPassword_(user.password, user.username), userType, fullName,
       serializeStudentIds_(studentIds),
-      (user.assignedClasses && user.assignedClasses.length) ? JSON.stringify(user.assignedClasses) : ''
+      (user.assignedClasses && user.assignedClasses.length) ? JSON.stringify(user.assignedClasses) : '',
+      (user.advisoryClasses && user.advisoryClasses.length) ? JSON.stringify(user.advisoryClasses) : ''
     ]);
     logActivity_('AdminCreateUser', user.username, userType);
     return createResponse_(true, 'User created');
@@ -707,6 +717,8 @@ function adminUpdateUser_(user) {
           .map(id => sanitizeString_(id.toString(), 64)).filter(Boolean);
         sheet.getRange(row, 5).setValue(serializeStudentIds_(studentIds));
         sheet.getRange(row, 6).setValue((user.assignedClasses && user.assignedClasses.length) ? JSON.stringify(user.assignedClasses) : '');
+        // Only the portal sends this, so other callers leave the column as it is
+        if (Array.isArray(user.advisoryClasses)) sheet.getRange(row, 7).setValue(user.advisoryClasses.length ? JSON.stringify(user.advisoryClasses) : '');
         logActivity_('AdminUpdateUser', user.username, 'updated');
         return createResponse_(true, 'User updated');
       }
@@ -1013,7 +1025,7 @@ function determineStatus_(studentId) {
     let lastStatus = 'OUT';
     for (let i = data.length-1; i >= 1; i--) {
       const logDate = new Date(data[i][0]);
-      if (logDate >= todayPh && logDate < tomorrowPh && data[i][2] === studentId) {
+      if (logDate >= todayPh && logDate < tomorrowPh && String(data[i][2]) === String(studentId)) {
         lastStatus = data[i][5]; break;
       }
     }
@@ -1694,25 +1706,30 @@ function ownerOnly_() {
 // MANUAL ATTENDANCE (portal admin page: typed, pasted or scanned by phone NFC)
 // ========================================================
 
-function portalRoster_(session) {
-  if (session.userType !== 'admin') return createResponse_(false, 'Not allowed');
-  const data = SpreadsheetApp.openById(STUDENTS_SHEET_ID).getSheetByName(STUDENTS_SHEET_NAME).getDataRange().getValues();
-  const students = data.slice(1)
-    .filter(r => r[1] && r[2])
-    .map(r => ({ cardUID: String(r[0]).trim(), studentId: String(r[1]).trim(), name: String(r[2]), class: String(r[3]) }));
-  return createResponse_(true, 'Roster', { students });
+// Read from the sheet each time, so a change by the admin applies right away
+function advisoryClasses_(username) {
+  const rows = SpreadsheetApp.openById(USERS_SHEET_ID).getSheetByName(USERS_SHEET_NAME).getDataRange().getValues();
+  const row = rows.slice(1).find(r => r[0] === username && r[2] === 'teacher');
+  try { return row && row[6] ? JSON.parse(row[6]).map(c => String(c).trim()) : []; } catch (_) { return []; }
 }
 
-// data: { studentIds, status: 'auto'|'IN'|'OUT', time: unix seconds or empty for now, notify }
+function portalRoster_(session) {
+  if (session.userType !== 'admin' && session.userType !== 'teacher') return createResponse_(false, 'Not allowed');
+  const advisory = session.userType === 'teacher' ? advisoryClasses_(session.username) : null; // null = admin, all classes
+  const data = SpreadsheetApp.openById(STUDENTS_SHEET_ID).getSheetByName(STUDENTS_SHEET_NAME).getDataRange().getValues();
+  const students = data.slice(1)
+    .filter(r => r[1] && r[2] && (!advisory || advisory.includes(String(r[3]).trim())))
+    .map(r => ({ cardUID: String(r[0]).trim(), studentId: String(r[1]).trim(), name: String(r[2]), class: String(r[3]) }));
+  return createResponse_(true, 'Roster', { students, advisory });
+}
+
+// data.entries: [{ key, studentId, status: 'auto'|'IN'|'OUT', time: unix seconds of the tap, notify }]
 // Rows are placed in time order because the status and live count functions read the sheet that way.
 function portalMarkAttendance_(session, data) {
   if (session.userType !== 'admin') return createResponse_(false, 'Not allowed');
   try {
-    const ids = [...new Set((data.studentIds || []).map(id => String(id).trim()).filter(String))];
-    if (!ids.length || ids.length > 200) return createResponse_(false, 'Choose 1 to 200 students');
-    if (!['auto', 'IN', 'OUT'].includes(data.status)) return createResponse_(false, 'Invalid status');
-    const when = data.time ? utcSecondsToDate_(Number(data.time)) : new Date();
-    if (isNaN(when.getTime()) || when.getTime() > Date.now() + 5 * 60 * 1000) return createResponse_(false, 'The time cannot be in the future');
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    if (!entries.length || entries.length > 200) return createResponse_(false, 'Send 1 to 200 entries');
 
     const students = {};
     SpreadsheetApp.openById(STUDENTS_SHEET_ID).getSheetByName(STUDENTS_SHEET_NAME).getDataRange().getValues()
@@ -1723,36 +1740,91 @@ function portalMarkAttendance_(session, data) {
     withLock_(() => {
       const sheet = SpreadsheetApp.openById(LOGS_SHEET_ID).getSheetByName(LOGS_SHEET_NAME);
       const logs = sheet.getDataRange().getValues();
-      let after = logs.length; // sheet row the new entries go after
-      while (after > 1 && new Date(logs[after - 1][0]) > when) after--;
+      const known = logs.slice(1).map(l => ({ id: String(l[2]).trim(), at: new Date(l[0]).getTime(), status: l[5] }));
+      const inserts = {}; // sheet row to insert after -> new rows
 
-      const rows = [];
-      ids.forEach(id => {
+      entries.slice().sort((a, b) => a.time - b.time).forEach(e => {
+        const id = String(e.studentId).trim();
         const student = students[id];
-        if (!student) { results.push({ studentId: id, saved: false, note: 'Unknown student ID' }); return; }
-        const name = String(student[2]);
-        const mine = logs.slice(1).filter(l => String(l[2]).trim() === id && day(new Date(l[0])) === day(when));
-        const earlier = mine.filter(l => new Date(l[0]) <= when);
-        const status = data.status !== 'auto' ? data.status
-          : (earlier.length && earlier[earlier.length - 1][5] === 'IN' ? 'OUT' : 'IN');
-        // Guards against a double tap or pressing Save twice
-        if (mine.some(l => Math.abs(new Date(l[0]) - when) < 60000 && (data.status === 'auto' || l[5] === status))) {
-          results.push({ studentId: id, name, saved: false, note: 'Already recorded less than a minute apart' });
-          return;
-        }
-        rows.push([when, student[0], student[1], student[2], student[3], status, 'manual:' + session.username]);
-        results.push({ studentId: id, name, saved: true, status });
-        alerts.push({ studentId: id, name, status, unixTime: Math.floor(when.getTime() / 1000) });
+        const when = utcSecondsToDate_(Number(e.time));
+        const reply = (saved, extra) => results.push(Object.assign({ key: e.key, studentId: id, name: student ? String(student[2]) : '', saved }, extra));
+        if (!student) return reply(false, { note: 'Unknown student ID' });
+        if (!['auto', 'IN', 'OUT'].includes(e.status)) return reply(false, { note: 'Invalid status' });
+        if (!Number(e.time) || isNaN(when.getTime()) || when.getTime() > Date.now() + 5 * 60 * 1000) return reply(false, { note: 'Time is in the future. Check the phone clock.' });
+
+        const at = when.getTime();
+        const mine = known.filter(k => k.id === id && day(new Date(k.at)) === day(when)).sort((a, b) => a.at - b.at);
+        // Same tap sent twice, for example after a weak signal
+        if (mine.some(k => Math.floor(k.at / 1000) === Math.floor(at / 1000))) return reply(false, { note: 'Already saved' });
+        const earlier = mine.filter(k => k.at < at);
+        const last = earlier[earlier.length - 1];
+        const status = e.status !== 'auto' ? e.status : (last && last.status === 'IN' ? 'OUT' : 'IN');
+        // IN then OUT is allowed at any time. Only the same status again within a minute is skipped.
+        if (last && last.status === status && at - last.at < 60000) return reply(false, { note: 'Already ' + status });
+
+        let after = logs.length;
+        while (after > 1 && new Date(logs[after - 1][0]).getTime() > at) after--;
+        (inserts[after] = inserts[after] || []).push([when, student[0], student[1], student[2], student[3], status, 'manual:' + session.username]);
+        known.push({ id, at, status });
+        reply(true, { status });
+        if (e.notify !== false) alerts.push({ studentId: id, name: String(student[2]), status, unixTime: Math.floor(at / 1000) });
       });
 
-      if (rows.length) {
+      // Bottom first, so the row numbers above stay correct
+      Object.keys(inserts).map(Number).sort((a, b) => b - a).forEach(after => {
+        const rows = inserts[after];
         sheet.insertRowsAfter(after, rows.length);
         sheet.getRange(after + 1, 1, rows.length, 7).setValues(rows);
-      }
+      });
     });
 
-    logActivity_('Manual', session.username, alerts.length + ' record(s) for ' + Utilities.formatDate(when, PH_TIMEZONE, 'yyyy-MM-dd HH:mm'));
-    if (data.notify !== false) notifyParents_(alerts); // only today's entries reach parents
+    logActivity_('Manual', session.username, results.filter(r => r.saved).length + ' record(s)');
+    notifyParents_(alerts); // only today's entries reach parents
     return createResponse_(true, 'Saved', { results });
   } catch (error) { logError_('portalMarkAttendance', error); return createResponse_(false, 'Error saving attendance'); }
+}
+
+// Add or edit a student (portal admins). The student ID cannot change because
+// logs, parent accounts and Messenger links all point to it.
+function portalSaveStudent_(session, student, isNew) {
+  if (session.userType !== 'admin' && session.userType !== 'teacher') return createResponse_(false, 'Not allowed');
+  try {
+    // A leading = + - @ would be read by Sheets as a formula
+    const clean = (v, max) => sanitizeString_(String(v || ''), max).replace(/^[=+\-@\s]+/, '');
+    const id = clean(student && student.studentId, 64);
+    const name = clean(student && student.name, 128);
+    const cls = clean(student && student.class, 64);
+    const card = clean(student && student.cardUID, 64).toUpperCase();
+    if (!/^[A-Za-z0-9\-]+$/.test(id) || !name || !cls || !card) return createResponse_(false, 'Fill in student ID, name, class and card number');
+    const key = v => String(v).toUpperCase().replace(/[^0-9A-Z]/g, '');
+    const advisory = session.userType === 'teacher' ? advisoryClasses_(session.username) : null;
+    if (advisory && !advisory.includes(cls)) return createResponse_(false, 'You can only use your advisory classes');
+
+    return withLock_(() => {
+      const sheet = SpreadsheetApp.openById(STUDENTS_SHEET_ID).getSheetByName(STUDENTS_SHEET_NAME);
+      const data = sheet.getDataRange().getValues();
+      let row = 0, owner = null;
+      for (let i = 1; i < data.length; i++) {
+        if (String(data[i][1]).trim() === id) row = i + 1;
+        else if (data[i][0] && key(data[i][0]) === key(card)) owner = data[i][2];
+      }
+      if (isNew && row) return createResponse_(false, 'That student ID already exists');
+      if (!isNew && !row) return createResponse_(false, 'Student not found. Refresh and try again.');
+      // A teacher cannot take over or move a student from another class
+      if (advisory && row && !isNew && !advisory.includes(String(data[row - 1][3]).trim())) return createResponse_(false, 'This student is not in your advisory class');
+      if (owner !== null) return createResponse_(false, 'That card is already used by ' + (advisory ? 'another student' : owner));
+
+      if (!row) { const last = sheet.getLastRow(); sheet.insertRowAfter(last); row = last + 1; }
+      sheet.getRange(row, 1).setNumberFormat('@'); // keep card numbers as text
+      if (isNew && id.charAt(0) === '0') sheet.getRange(row, 2).setNumberFormat('@'); // keep leading zeros
+      if (isNew) sheet.getRange(row, 1, 1, 4).setValues([[card, id, name, cls]]);
+      else {
+        sheet.getRange(row, 1).setValue(card);
+        sheet.getRange(row, 3, 1, 2).setValues([[name, cls]]);
+      }
+      CacheService.getScriptCache().remove('PUBLIC_LIVE_STATS');
+      logActivity_('Student', session.username, (isNew ? 'added ' : 'edited ') + id);
+      return createResponse_(true, 'Student saved');
+    });
+  } catch (error) { logError_('portalSaveStudent', error); return createResponse_(false, 'Error saving student'); }
 }
