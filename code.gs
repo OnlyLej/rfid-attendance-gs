@@ -39,10 +39,10 @@
 // CONFIGURATION — UPDATE THESE IDs
 // ========================================================
 
-const STUDENTS_SHEET_ID   = 'YOUR_STUDENTS_SPREADSHEET_ID';
-const LOGS_SHEET_ID       = 'YOUR_LOGS_SPREADSHEET_ID';
-const USERS_SHEET_ID      = 'YOUR_USERS_SPREADSHEET_ID';
-const SESSIONS_SHEET_ID   = 'YOUR_SESSIONS_SPREADSHEET_ID'; // can be the same as Users
+const STUDENTS_SHEET_ID   = 'change';
+const LOGS_SHEET_ID       = 'change';
+const USERS_SHEET_ID      = 'change';
+const SESSIONS_SHEET_ID   = 'change';
 
 const STUDENTS_SHEET_NAME = 'Students';
 const LOGS_SHEET_NAME     = 'Logs';
@@ -68,6 +68,7 @@ const RATE_LIMITS = {
   device     : { max: 120, window: 60 * 1000 },
   read       : { max: 60,  window: 60 * 1000 },
   write      : { max: 30,  window: 60 * 1000 },
+  manual     : { max: 120, window: 60 * 1000 },
   default    : { max: 30,  window: 60 * 1000 }
 };
 
@@ -335,6 +336,7 @@ function doGet(e) {
       case 'getLiveCounts':     return getLiveCounts_(session);
       case 'getParentLinks':    return getParentLinks_(session);
       case 'portalGetUsers':    return portalGetUsers_(session);
+      case 'portalRoster':      return portalRoster_(session);
       default:                  return createResponse_(false, 'Invalid action');
     }
   } catch(error) {
@@ -393,6 +395,14 @@ function doPost(e) {
       if (session.userType !== 'admin') return createResponse_(false, 'Not allowed');
       if (data.action === 'portalDeleteData') return portalDeleteData_(session, data.type, data.id);
       return data.action === 'portalSaveUser' ? portalSaveUser_(data.user, data.isNew) : portalDeleteUser_(data.username);
+    }
+
+    // ── MANUAL ATTENDANCE (portal admins only) ──
+    if (data.action === 'portalMarkAttendance') {
+      if (!checkRateLimit_(data.sessionToken || 'anon', 'manual').allowed) return createResponse_(false, 'Too many saves. Wait a minute and try again.');
+      const session = verifySession_(data.sessionToken);
+      if (!session) return createResponse_(false, 'Session expired or invalid');
+      return portalMarkAttendance_(session, data);
     }
 
     if (data.action === 'logout') {
@@ -1678,4 +1688,71 @@ function portalDeleteData_(session, type, id) {
 function ownerOnly_() {
   const active = Session.getActiveUser().getEmail();
   if (!active || active !== Session.getEffectiveUser().getEmail()) throw new Error('Not allowed');
+}
+
+// ========================================================
+// MANUAL ATTENDANCE (portal admin page: typed, pasted or scanned by phone NFC)
+// ========================================================
+
+function portalRoster_(session) {
+  if (session.userType !== 'admin') return createResponse_(false, 'Not allowed');
+  const data = SpreadsheetApp.openById(STUDENTS_SHEET_ID).getSheetByName(STUDENTS_SHEET_NAME).getDataRange().getValues();
+  const students = data.slice(1)
+    .filter(r => r[1] && r[2])
+    .map(r => ({ cardUID: String(r[0]).trim(), studentId: String(r[1]).trim(), name: String(r[2]), class: String(r[3]) }));
+  return createResponse_(true, 'Roster', { students });
+}
+
+// data: { studentIds, status: 'auto'|'IN'|'OUT', time: unix seconds or empty for now, notify }
+// Rows are placed in time order because the status and live count functions read the sheet that way.
+function portalMarkAttendance_(session, data) {
+  if (session.userType !== 'admin') return createResponse_(false, 'Not allowed');
+  try {
+    const ids = [...new Set((data.studentIds || []).map(id => String(id).trim()).filter(String))];
+    if (!ids.length || ids.length > 200) return createResponse_(false, 'Choose 1 to 200 students');
+    if (!['auto', 'IN', 'OUT'].includes(data.status)) return createResponse_(false, 'Invalid status');
+    const when = data.time ? utcSecondsToDate_(Number(data.time)) : new Date();
+    if (isNaN(when.getTime()) || when.getTime() > Date.now() + 5 * 60 * 1000) return createResponse_(false, 'The time cannot be in the future');
+
+    const students = {};
+    SpreadsheetApp.openById(STUDENTS_SHEET_ID).getSheetByName(STUDENTS_SHEET_NAME).getDataRange().getValues()
+      .slice(1).forEach(r => { if (r[1] && r[2]) students[String(r[1]).trim()] = r; });
+
+    const day = d => Utilities.formatDate(d, PH_TIMEZONE, 'yyyy-MM-dd');
+    const results = [], alerts = [];
+    withLock_(() => {
+      const sheet = SpreadsheetApp.openById(LOGS_SHEET_ID).getSheetByName(LOGS_SHEET_NAME);
+      const logs = sheet.getDataRange().getValues();
+      let after = logs.length; // sheet row the new entries go after
+      while (after > 1 && new Date(logs[after - 1][0]) > when) after--;
+
+      const rows = [];
+      ids.forEach(id => {
+        const student = students[id];
+        if (!student) { results.push({ studentId: id, saved: false, note: 'Unknown student ID' }); return; }
+        const name = String(student[2]);
+        const mine = logs.slice(1).filter(l => String(l[2]).trim() === id && day(new Date(l[0])) === day(when));
+        const earlier = mine.filter(l => new Date(l[0]) <= when);
+        const status = data.status !== 'auto' ? data.status
+          : (earlier.length && earlier[earlier.length - 1][5] === 'IN' ? 'OUT' : 'IN');
+        // Guards against a double tap or pressing Save twice
+        if (mine.some(l => Math.abs(new Date(l[0]) - when) < 60000 && (data.status === 'auto' || l[5] === status))) {
+          results.push({ studentId: id, name, saved: false, note: 'Already recorded less than a minute apart' });
+          return;
+        }
+        rows.push([when, student[0], student[1], student[2], student[3], status, 'manual:' + session.username]);
+        results.push({ studentId: id, name, saved: true, status });
+        alerts.push({ studentId: id, name, status, unixTime: Math.floor(when.getTime() / 1000) });
+      });
+
+      if (rows.length) {
+        sheet.insertRowsAfter(after, rows.length);
+        sheet.getRange(after + 1, 1, rows.length, 7).setValues(rows);
+      }
+    });
+
+    logActivity_('Manual', session.username, alerts.length + ' record(s) for ' + Utilities.formatDate(when, PH_TIMEZONE, 'yyyy-MM-dd HH:mm'));
+    if (data.notify !== false) notifyParents_(alerts); // only today's entries reach parents
+    return createResponse_(true, 'Saved', { results });
+  } catch (error) { logError_('portalMarkAttendance', error); return createResponse_(false, 'Error saving attendance'); }
 }
