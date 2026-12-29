@@ -13,6 +13,9 @@
 
 </div>
 
+> [!IMPORTANT]
+> **Archived.** This is now combined into [ridap-api](https://github.com/OnlyLej/ridap-api) and is kept for reference.
+
 > [!CAUTION]
 > These sheets hold **students' personal data**. Keep them private, and never commit real spreadsheet IDs, API keys or passwords.
 
@@ -31,7 +34,7 @@
 |---|---|
 | `Students` | CardUID, StudentId, Name, Class |
 | `Logs` | Timestamp, CardUID, StudentId, Name, Class, Status, DeviceId |
-| `Users` | Username, PasswordHash, UserType, FullName, StudentIds, AssignedClasses |
+| `Users` | Username, PasswordHash, UserType, FullName, StudentIds, AssignedClasses, AdvisoryClasses |
 | `Sessions` | Created by `createSessionsSheet()` |
 | `ParentLinks` | Created by `createParentLinksSheet()` |
 
@@ -54,15 +57,16 @@ Create the first three yourself, with a header row. `ParentLinks` lives in the U
 | Caller | Auth | Actions |
 |---|---|---|
 | ESP32 | Device API key | `getStudentWhitelist`, `getLatestStatuses`, `markAttendance`, `batchMarkAttendance` |
-| Portal | Session token | `getDashboardStats`, `getLogs`, `getStudents`, `getClasses`, `getLiveCounts`, `getParentLinks`, `reviewParentLink` |
-| Portal admin | Session token | `portalGetUsers`, `portalSaveUser`, `portalDeleteUser`, `portalDeleteData` |
+| Portal | Session token | `getDashboardStats`, `getLogs`, `getStudents`, `getClasses`, `getLiveCounts`, `getParentLinks`, `reviewParentLink`, `portalRoster`, `portalSaveStudent` |
+| Portal admin | Session token | `portalGetUsers`, `portalSaveUser`, `portalDeleteUser`, `portalDeleteData`, `portalMarkAttendance` |
 | Messenger bot | Bot secret | `bot*` actions |
 | Public | None | `authenticateUser`, `getPublicLiveStats`, `logout` |
 
 ## 🧩 The Ecosystem
 
 [![Portal](https://img.shields.io/badge/repo-Web_Portal-000000?style=for-the-badge&logo=nextdotjs)](https://github.com/OnlyLej/rfid-attendance-portal)
+[![API](https://img.shields.io/badge/repo-API-f38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://github.com/OnlyLej/ridap-api)
 [![PCB](https://img.shields.io/badge/repo-PCB-16a34a?style=for-the-badge&logo=kicad&logoColor=white)](https://github.com/OnlyLej/rfid-attendance-pcb)
 [![ESP32](https://img.shields.io/badge/repo-ESP32-e7352c?style=for-the-badge&logo=espressif&logoColor=white)](https://github.com/OnlyLej/rfid-attendance-esp)
-[![Bot](https://img.shields.io/badge/repo-Messenger_Bot-f38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://github.com/OnlyLej/rfid-attendance-cf-workers)
-[![Script](https://img.shields.io/badge/you_are_here-Apps_Script-4285F4?style=for-the-badge&logo=googleappsscript&logoColor=white)](https://github.com/OnlyLej/rfid-attendance-gs)
+[![Bot](https://img.shields.io/badge/archived-Messenger_Bot-f38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://github.com/OnlyLej/rfid-attendance-cf-workers)
+[![Script](https://img.shields.io/badge/archived-Apps_Script-4285F4?style=for-the-badge&logo=googleappsscript&logoColor=white)](https://github.com/OnlyLej/rfid-attendance-gs)
